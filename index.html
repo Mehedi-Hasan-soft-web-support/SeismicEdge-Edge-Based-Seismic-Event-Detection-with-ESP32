@@ -1,0 +1,364 @@
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seismic Station · node-01</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+/* =====================================================================
+   Drum-paper helicorder. Ink on paper, red ink when the ground moves.
+   ===================================================================== */
+:root{
+  --paper:#EFE9DC;
+  --paper-dark:#E4DCCB;
+  --rule:#D3C8B3;
+  --ink:#202B33;
+  --ink-soft:#6B7178;
+  --ink-b:#2C6E6A;
+  --alert:#B8322A;
+  --warn:#B0801C;
+  --pen:'IBM Plex Sans Condensed',system-ui,sans-serif;
+  --data:'IBM Plex Mono',ui-monospace,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{
+  background:var(--paper);
+  background-image:linear-gradient(var(--paper-dark) 1px,transparent 1px);
+  background-size:100% 28px;
+  color:var(--ink);
+  font-family:var(--data);
+  padding:20px 16px 48px;
+}
+.wrap{max-width:1000px;margin:0 auto}
+
+/* --- station header --- */
+header{
+  display:flex;flex-wrap:wrap;gap:12px;align-items:baseline;
+  justify-content:space-between;
+  border-bottom:2px solid var(--ink);padding-bottom:10px;
+}
+h1{
+  font-family:var(--pen);font-weight:700;font-size:22px;
+  letter-spacing:.16em;text-transform:uppercase;margin:0;
+}
+h1 span{color:var(--ink-soft);font-weight:500}
+.meta{font-size:12px;color:var(--ink-soft);letter-spacing:.06em}
+.link{display:inline-flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ink-soft)}
+.dot.live{background:var(--ink-b)}
+.dot.dead{background:var(--alert)}
+
+/* --- status stamp: the one loud element --- */
+.stamp{
+  margin:22px 0 18px;border:3px solid var(--ink);
+  padding:16px 20px;display:flex;flex-wrap:wrap;
+  gap:16px;align-items:center;justify-content:space-between;
+}
+.stamp h2{
+  font-family:var(--pen);font-weight:700;font-size:clamp(28px,7vw,54px);
+  letter-spacing:.06em;text-transform:uppercase;margin:0;line-height:.95;
+}
+.stamp p{margin:6px 0 0;font-size:12px;letter-spacing:.1em;color:var(--ink-soft);text-transform:uppercase}
+.stamp .peak{text-align:right;font-size:12px;letter-spacing:.1em;color:var(--ink-soft);text-transform:uppercase}
+.stamp .peak b{display:block;font-size:30px;font-weight:600;color:var(--ink);letter-spacing:0}
+.stamp.alert{border-color:var(--alert)}
+.stamp.alert h2,.stamp.alert .peak b{color:var(--alert)}
+.stamp.warn{border-color:var(--warn)}
+.stamp.warn h2{color:var(--warn)}
+.stamp.offline{border-color:var(--ink-soft)}
+.stamp.offline h2{color:var(--ink-soft)}
+
+/* --- sensor readouts --- */
+.rack{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.chan{border:1px solid var(--rule);border-left:4px solid var(--ink);padding:12px 14px;background:rgba(255,255,255,.35)}
+.chan.b{border-left-color:var(--ink-b)}
+.chan h3{font-family:var(--pen);font-size:12px;letter-spacing:.16em;text-transform:uppercase;margin:0 0 8px;color:var(--ink-soft)}
+.row{display:flex;justify-content:space-between;font-size:13px;padding:3px 0}
+.row b{font-weight:600}
+.bar{height:5px;background:var(--paper-dark);margin-top:9px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--ink);transition:width .35s ease}
+.chan.b .bar i{background:var(--ink-b)}
+.bar i.hot{background:var(--alert)}
+
+/* --- helicorder --- */
+.drum{margin:22px 0 8px;border:1px solid var(--rule);background:rgba(255,255,255,.45);padding:10px}
+.drum canvas{width:100%;height:230px;display:block}
+.caption{display:flex;flex-wrap:wrap;gap:16px;font-size:11px;letter-spacing:.08em;color:var(--ink-soft);text-transform:uppercase;padding:2px}
+.key{display:inline-flex;align-items:center;gap:6px}
+.key i{width:14px;height:2px;background:var(--ink)}
+.key.b i{background:var(--ink-b)}
+.key.r i{background:var(--alert)}
+
+/* --- log --- */
+h4{font-family:var(--pen);font-size:13px;letter-spacing:.16em;text-transform:uppercase;margin:30px 0 8px;border-bottom:1px solid var(--ink);padding-bottom:6px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font-family:var(--pen);font-weight:600;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-soft);text-align:left;padding:6px 8px 6px 0}
+td{padding:7px 8px 7px 0;border-top:1px solid var(--rule)}
+td.lvl{font-family:var(--pen);font-weight:600;letter-spacing:.08em}
+td.lvl.STRONG,td.lvl.MODERATE{color:var(--alert)}
+td.lvl.LIGHT{color:var(--warn)}
+.tag{font-size:10px;letter-spacing:.1em;border:1px solid var(--rule);padding:1px 5px;color:var(--ink-soft)}
+.empty{color:var(--ink-soft);font-size:13px;padding:14px 0}
+
+.notice{border:2px dashed var(--alert);color:var(--alert);padding:12px 14px;margin-bottom:18px;font-size:13px;line-height:1.5}
+.notice code{background:rgba(184,50,42,.09);padding:1px 4px}
+footer{margin-top:26px;font-size:11px;color:var(--ink-soft);letter-spacing:.08em}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Seismic Station <span>/ node-01</span></h1>
+    <div class="meta link">
+      <span class="dot" id="dot"></span><span id="linkTxt">connecting…</span>
+      &nbsp;·&nbsp;<span id="clock">--:--:--</span>
+    </div>
+  </header>
+
+  <div id="notice" class="notice" style="display:none"></div>
+
+  <div class="stamp" id="stamp">
+    <div>
+      <h2 id="statusTxt">WAITING</h2>
+      <p id="statusSub">no data received yet</p>
+    </div>
+    <div class="peak">peak ground motion<b id="peakTxt">— mg</b></div>
+  </div>
+
+  <div class="rack">
+    <div class="chan a">
+      <h3>Sensor A · 0x68</h3>
+      <div class="row"><span>motion</span><b id="magA">— mg</b></div>
+      <div class="row"><span>STA/LTA</span><b id="ratA">—</b></div>
+      <div class="bar"><i id="barA"></i></div>
+    </div>
+    <div class="chan b">
+      <h3>Sensor B · 0x69</h3>
+      <div class="row"><span>motion</span><b id="magB">— mg</b></div>
+      <div class="row"><span>STA/LTA</span><b id="ratB">—</b></div>
+      <div class="bar"><i id="barB"></i></div>
+    </div>
+  </div>
+
+  <div class="drum">
+    <canvas id="trace"></canvas>
+  </div>
+  <div class="caption">
+    <span class="key"><i></i>sensor a</span>
+    <span class="key b"><i></i>sensor b</span>
+    <span class="key r"><i></i>triggered</span>
+    <span id="span">last — minutes</span>
+  </div>
+
+  <h4>Event log</h4>
+  <table>
+    <thead><tr><th>Time</th><th>Level</th><th>Peak</th><th>Ratio</th><th>Duration</th><th>Sensors</th></tr></thead>
+    <tbody id="log"><tr><td colspan="6" class="empty">No events recorded.</td></tr></tbody>
+  </table>
+
+  <footer>Raw magnitudes, gravity removed. Values are uncalibrated MEMS readings — good for detecting shaking, not for reporting magnitude.</footer>
+</div>
+
+<script>
+/* ===================== 1. CONFIG — edit these two ===================== */
+const SB_URL      = "https://dmjdagyhpqejfgisjlll.supabase.co";
+const SB_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRtamRhZ3locHFlamZnaXNqbGxsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODYwNjkxMzUsImV4cCI6MjEwMTY0NTEzNX0.EAkU3aubM8TpIDB6uy7Lhw1feZdE911tcTYA2cHAFIw";
+const DEVICE_ID   = "node-01";
+const POLL_MS     = 1000;
+const HISTORY     = 90;      // rows drawn on the drum
+const STALE_MS    = 12000;   // no row for this long = node offline
+/* ==================================================================== */
+
+const $ = id => document.getElementById(id);
+const HEADERS = { apikey: SB_ANON_KEY, Authorization: "Bearer " + SB_ANON_KEY };
+
+if (SB_URL.includes("xxxxxx") || SB_ANON_KEY.startsWith("PASTE")) {
+  $("notice").style.display = "block";
+  $("notice").innerHTML =
+    "Set your project details first: open this file and replace <code>SB_URL</code> and " +
+    "<code>SB_ANON_KEY</code> at the top of the script with the values from " +
+    "Supabase → Project Settings → API.";
+}
+
+async function q(path) {
+  const r = await fetch(SB_URL + "/rest/v1/" + path, { headers: HEADERS });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+
+/* --------------------------- drawing --------------------------- */
+const cv = $("trace"), ctx = cv.getContext("2d");
+let rows = [];
+
+function sizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  cv.width  = cv.clientWidth  * dpr;
+  cv.height = cv.clientHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+window.addEventListener("resize", sizeCanvas);
+
+function draw() {
+  const W = cv.clientWidth, H = cv.clientHeight;
+  ctx.clearRect(0, 0, W, H);
+
+  // ruled paper
+  ctx.strokeStyle = "#D3C8B3"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = Math.round((H / 4) * i) + .5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+  for (let i = 0; i <= 6; i++) {
+    const x = Math.round((W / 6) * i) + .5;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+
+  if (!rows.length) {
+    ctx.fillStyle = "#6B7178";
+    ctx.font = "12px 'IBM Plex Mono',monospace";
+    ctx.fillText("waiting for the node to report…", 12, H / 2);
+    return;
+  }
+
+  // auto range, with a floor so idle noise does not look dramatic
+  let peak = 0.02;
+  rows.forEach(r => { peak = Math.max(peak, r.mag_a, r.mag_b, r.peak_g); });
+  const scale = v => H - (Math.min(v, peak) / peak) * (H - 10) - 5;
+  const stepX = W / Math.max(rows.length - 1, 1);
+
+  ctx.fillStyle = "#6B7178";
+  ctx.font = "10px 'IBM Plex Mono',monospace";
+  ctx.fillText((peak * 1000).toFixed(0) + " mg", 6, 13);
+
+  [["mag_a", "#202B33"], ["mag_b", "#2C6E6A"]].forEach(([key, color]) => {
+    ctx.lineWidth = 1.6; ctx.lineJoin = "round";
+    ctx.beginPath();
+    rows.forEach((r, i) => {
+      const x = i * stepX, y = scale(r[key]);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.strokeStyle = color; ctx.stroke();
+  });
+
+  // red ink over the triggered segments
+  ctx.strokeStyle = "#B8322A"; ctx.lineWidth = 2.4;
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i].status === "IDLE" && rows[i - 1].status === "IDLE") continue;
+    const top = Math.min(scale(rows[i].mag_a), scale(rows[i].mag_b));
+    ctx.beginPath();
+    ctx.moveTo((i - 1) * stepX, Math.min(scale(rows[i-1].mag_a), scale(rows[i-1].mag_b)));
+    ctx.lineTo(i * stepX, top);
+    ctx.stroke();
+  }
+}
+
+/* --------------------------- readouts --------------------------- */
+const mg = v => (v * 1000).toFixed(1) + " mg";
+
+function paint(latest, stale) {
+  const stamp = $("stamp");
+  stamp.className = "stamp";
+
+  if (stale || !latest) {
+    stamp.classList.add("offline");
+    $("statusTxt").textContent = latest ? "NODE OFFLINE" : "WAITING";
+    $("statusSub").textContent = latest
+      ? "no reading in the last " + (STALE_MS / 1000) + " seconds"
+      : "no data received yet";
+    $("dot").className = "dot dead";
+    $("linkTxt").textContent = latest ? "node silent" : "no data";
+    return;
+  }
+
+  $("dot").className = "dot live";
+  $("linkTxt").textContent = "receiving";
+
+  const s = latest.status;
+  if (s === "SHAKING") {
+    stamp.classList.add("alert");
+    $("statusTxt").textContent = "SEISMIC EVENT";
+    $("statusSub").textContent = "both sensors triggered";
+  } else if (s === "SINGLE") {
+    stamp.classList.add("warn");
+    $("statusTxt").textContent = "SINGLE SENSOR";
+    $("statusSub").textContent = "one sensor moved — likely a local bump";
+  } else {
+    $("statusTxt").textContent = "QUIET";
+    $("statusSub").textContent = "ground is steady";
+  }
+
+  $("peakTxt").textContent = mg(latest.peak_g);
+  $("magA").textContent = mg(latest.mag_a);
+  $("magB").textContent = mg(latest.mag_b);
+  $("ratA").textContent = latest.ratio_a.toFixed(2);
+  $("ratB").textContent = latest.ratio_b.toFixed(2);
+
+  [["barA", latest.mag_a, latest.ratio_a], ["barB", latest.mag_b, latest.ratio_b]]
+    .forEach(([id, m, r]) => {
+      const el = $(id);
+      el.style.width = Math.min(100, (m / 0.05) * 100) + "%";
+      el.className = r > 4 ? "hot" : "";
+    });
+
+  if (rows.length > 1) {
+    const mins = (new Date(rows.at(-1).created_at) - new Date(rows[0].created_at)) / 60000;
+    $("span").textContent = "last " + mins.toFixed(0) + " minutes";
+  }
+}
+
+function paintLog(events) {
+  const tb = $("log");
+  if (!events.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">No events recorded.</td></tr>';
+    return;
+  }
+  tb.innerHTML = events.map(e => `
+    <tr>
+      <td>${new Date(e.started_at).toLocaleString([], {month:'short', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'})}</td>
+      <td class="lvl ${e.level}">${e.level}</td>
+      <td>${mg(e.peak_g)}</td>
+      <td>${e.peak_ratio.toFixed(1)}×</td>
+      <td>${(e.duration_ms / 1000).toFixed(1)} s</td>
+      <td><span class="tag">${e.confirmed ? "A + B" : "single"}</span></td>
+    </tr>`).join("");
+}
+
+/* ----------------------------- poll ----------------------------- */
+async function tick() {
+  try {
+    const [r, ev] = await Promise.all([
+      q(`seismic_readings?select=*&device_id=eq.${DEVICE_ID}&order=created_at.desc&limit=${HISTORY}`),
+      q(`seismic_events?select=*&device_id=eq.${DEVICE_ID}&order=started_at.desc&limit=15`)
+    ]);
+    rows = r.reverse();
+    const latest = rows.at(-1);
+    const stale  = latest ? (Date.now() - new Date(latest.created_at).getTime() > STALE_MS) : true;
+    paint(latest, stale);
+    paintLog(ev);
+    draw();
+  } catch (err) {
+    $("dot").className = "dot dead";
+    $("linkTxt").textContent = "database unreachable";
+    console.error(err);
+  }
+}
+
+setInterval(() => {
+  $("clock").textContent = new Date().toLocaleTimeString([], {hour12:false});
+}, 1000);
+
+sizeCanvas();
+tick();
+setInterval(tick, POLL_MS);
+</script>
+</body>
+</html>
