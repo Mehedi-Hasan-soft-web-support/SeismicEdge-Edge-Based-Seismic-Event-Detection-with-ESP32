@@ -1,0 +1,320 @@
+/* =====================================================================
+   SEISMIC DETECTION NODE  |  ESP32 + 2x MPU6050  ->  Supabase
+   ---------------------------------------------------------------------
+   WIRING (both sensors share ONE I2C bus):
+
+     MPU6050 #A            MPU6050 #B            ESP32
+     ----------            ----------            -----
+     VCC  ---------------- VCC  ---------------- 3V3
+     GND  ---------------- GND  ---------------- GND
+     SDA  ---------------- SDA  ---------------- GPIO21
+     SCL  ---------------- SCL  ---------------- GPIO22
+     AD0  -> GND (0x68)    AD0  -> 3V3 (0x69)
+
+   Mount both sensors HARD on the same rigid surface (wall / floor / pillar).
+   Loose breadboard = false alarms.
+
+   Board:  ESP32 Dev Module     Libraries: none extra (Wire/WiFi/HTTPClient)
+   ===================================================================== */
+
+#include <Wire.h> 
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+
+/* ------------------------- 1. USER CONFIG ------------------------- */
+const char* WIFI_SSID   = "earth";
+const char* WIFI_PASS   = "12345678";
+
+// Supabase -> Project Settings -> API
+const char* SB_URL      = "https://dmjdagyhpqejfgisjlll.supabase.co";
+const char* SB_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRtamRhZ3locHFlamZnaXNqbGxsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODYwNjkxMzUsImV4cCI6MjEwMTY0NTEzNX0.EAkU3aubM8TpIDB6uy7Lhw1feZdE911tcTYA2cHAFIw";
+
+const char* DEVICE_ID   = "node-02";
+
+/* --------------------- 2. DETECTION TUNING ------------------------ */
+const float TRIG_RATIO   = 4.0f;    // STA/LTA ratio to fire
+const float TRIG_FLOOR_G = 0.010f;  // absolute floor, ignore tiny noise (g)
+const float DETRIG_RATIO = 2.0f;    // ratio to fall back below
+const uint32_t DETRIG_HOLD_MS = 1200;  // must stay quiet this long to end event
+const uint32_t PAIR_WINDOW_MS = 800;   // both sensors within this = CONFIRMED
+
+const uint32_t POST_IDLE_MS    = 2000; // upload period when quiet
+const uint32_t POST_ACTIVE_MS  = 500;  // upload period while shaking
+
+/* --------------------------- 3. I2C ------------------------------- */
+#define SDA_PIN 21
+#define SCL_PIN 22
+const uint8_t MPU_A = 0x68;
+const uint8_t MPU_B = 0x69;
+
+#define REG_SMPLRT_DIV   0x19
+#define REG_CONFIG       0x1A
+#define REG_ACCEL_CONFIG 0x1C
+#define REG_ACCEL_XOUT_H 0x3B
+#define REG_PWR_MGMT_1   0x6B
+
+const float ACC_LSB = 8192.0f;   // +-4g full scale
+const uint32_t SAMPLE_US = 10000;  // 100 Hz
+
+/* ---------------------- 4. DETECTOR STATE ------------------------- */
+struct Detector {
+  bool  ok        = false;   // sensor responding
+  bool  primed    = false;   // baseline settled
+  float bx = 0, by = 0, bz = 0;   // gravity baseline (slow EMA)
+  float mag       = 0;       // latest vibration magnitude (g)
+  float sta       = 0;       // short term average
+  float lta       = 0.002f;  // long term average
+  float ratio     = 1.0f;
+  bool  fired     = false;
+  uint32_t firedAt = 0;
+};
+
+Detector detA, detB;
+
+// alpha = 1 / (window_seconds * sample_rate)
+const float A_BASE = 0.0010f;  // gravity tracker ~10 s
+const float A_STA  = 0.0333f;  // ~0.3 s
+const float A_LTA  = 0.0010f;  // ~10 s
+
+/* ---------------------- 5. EVENT STATE ---------------------------- */
+bool     eventActive   = false;
+bool     eventConfirmed= false;
+uint32_t eventStartMs  = 0;
+uint32_t quietSinceMs  = 0;
+float    eventPeakG    = 0;
+float    eventPeakRatio= 0;
+
+float    windowPeakG   = 0;    // peak since last upload
+uint32_t lastPostMs    = 0;
+uint32_t lastSampleUs  = 0;
+
+/* ================= MPU6050 low level (no library) ================= */
+void mpuWrite(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+bool mpuInit(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  if (Wire.endTransmission() != 0) return false;      // nothing on this address
+
+  mpuWrite(addr, REG_PWR_MGMT_1, 0x80); delay(100);   // device reset
+  mpuWrite(addr, REG_PWR_MGMT_1, 0x00); delay(50);    // wake up
+  mpuWrite(addr, REG_CONFIG,       0x03);             // DLPF 44 Hz (kills hi-freq noise)
+  mpuWrite(addr, REG_SMPLRT_DIV,   0x09);             // 1kHz/(1+9) = 100 Hz
+  mpuWrite(addr, REG_ACCEL_CONFIG, 0x08);             // +-4 g
+  return true;
+}
+
+bool mpuReadAccel(uint8_t addr, float &ax, float &ay, float &az) {
+  Wire.beginTransmission(addr);
+  Wire.write(REG_ACCEL_XOUT_H);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(addr, (uint8_t)6) != 6)  return false;
+
+  int16_t rx = (Wire.read() << 8) | Wire.read();
+  int16_t ry = (Wire.read() << 8) | Wire.read();
+  int16_t rz = (Wire.read() << 8) | Wire.read();
+
+  ax = rx / ACC_LSB;
+  ay = ry / ACC_LSB;
+  az = rz / ACC_LSB;
+  return true;
+}
+
+/* ==================== STA / LTA detection ========================= */
+void updateDetector(Detector &d, float ax, float ay, float az) {
+  if (!d.primed) {                       // first sample -> seed baseline
+    d.bx = ax; d.by = ay; d.bz = az;
+    d.primed = true;
+  }
+  // slow EMA follows gravity + tilt, so only real motion survives
+  d.bx += A_BASE * (ax - d.bx);
+  d.by += A_BASE * (ay - d.by);
+  d.bz += A_BASE * (az - d.bz);
+
+  float dx = ax - d.bx, dy = ay - d.by, dz = az - d.bz;
+  d.mag = sqrtf(dx * dx + dy * dy + dz * dz);
+
+  d.sta += A_STA * (d.mag - d.sta);
+  // freeze the long-term average while triggered, otherwise the event
+  // slowly teaches the detector that shaking is "normal"
+  if (!d.fired) d.lta += A_LTA * (d.mag - d.lta);
+
+  float lta = d.lta < 0.0015f ? 0.0015f : d.lta;   // divide-by-zero guard
+  d.ratio = d.sta / lta;
+
+  bool hot = (d.ratio > TRIG_RATIO) && (d.sta > TRIG_FLOOR_G);
+  if (hot && !d.fired) { d.fired = true; d.firedAt = millis(); }
+  if (!hot && d.fired && d.ratio < DETRIG_RATIO) d.fired = false;
+}
+
+const char* levelFor(float g) {
+  if (g >= 0.150f) return "STRONG";
+  if (g >= 0.050f) return "MODERATE";
+  if (g >= 0.020f) return "LIGHT";
+  return "MICRO";
+}
+
+/* ======================== Supabase POST ========================== */
+bool sbPost(const char* table, const String &json) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  WiFiClientSecure client;
+  client.setInsecure();               // demo level: skip cert pinning
+  client.setTimeout(5000);
+
+  HTTPClient http;
+  String url = String(SB_URL) + "/rest/v1/" + table;
+  if (!http.begin(client, url)) return false;
+
+  http.setTimeout(5000);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("apikey", SB_ANON_KEY);
+  http.addHeader("Authorization", String("Bearer ") + SB_ANON_KEY);
+  http.addHeader("Prefer", "return=minimal");
+
+  int code = http.POST(json);
+  http.end();
+
+  if (code != 201 && code != 200) {
+    Serial.printf("[SB] %s failed, HTTP %d\n", table, code);
+    return false;
+  }
+  return true;
+}
+
+void postReading(const char* status) {
+  char body[300];
+  snprintf(body, sizeof(body),
+    "{\"device_id\":\"%s\",\"mag_a\":%.5f,\"mag_b\":%.5f,"
+    "\"ratio_a\":%.2f,\"ratio_b\":%.2f,\"peak_g\":%.5f,\"status\":\"%s\"}",
+    DEVICE_ID, detA.mag, detB.mag, detA.ratio, detB.ratio, windowPeakG, status);
+  sbPost("seismic_readings", String(body));
+}
+
+void postEvent(uint32_t durationMs) {
+  char body[300];
+  snprintf(body, sizeof(body),
+    "{\"device_id\":\"%s\",\"duration_ms\":%lu,\"peak_g\":%.5f,"
+    "\"peak_ratio\":%.2f,\"level\":\"%s\",\"confirmed\":%s}",
+    DEVICE_ID, (unsigned long)durationMs, eventPeakG, eventPeakRatio,
+    levelFor(eventPeakG), eventConfirmed ? "true" : "false");
+  sbPost("seismic_events", String(body));
+  Serial.printf("[EVENT] %s  peak=%.4f g  %lu ms  confirmed=%d\n",
+                levelFor(eventPeakG), eventPeakG,
+                (unsigned long)durationMs, eventConfirmed);
+}
+
+/* ============================ SETUP ============================== */
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("[WiFi] connecting");
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    delay(400); Serial.print(".");
+  }
+  Serial.println(WiFi.status() == WL_CONNECTED
+                 ? "\n[WiFi] connected: " + WiFi.localIP().toString()
+                 : "\n[WiFi] FAILED (will retry)");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n=== Seismic Node booting ===");
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+
+  detA.ok = mpuInit(MPU_A);
+  detB.ok = mpuInit(MPU_B);
+  Serial.printf("[MPU] A(0x68): %s | B(0x69): %s\n",
+                detA.ok ? "OK" : "NOT FOUND",
+                detB.ok ? "OK" : "NOT FOUND");
+  if (!detA.ok && !detB.ok)
+    Serial.println("[MPU] Check wiring + AD0 pins (A->GND, B->3V3).");
+
+  connectWiFi();
+
+  Serial.println("[CAL] settling baseline, keep the sensors still ~10 s...");
+  uint32_t t0 = millis();
+  float ax, ay, az;
+  while (millis() - t0 < 10000) {                 // pre-charge the EMAs
+    if (detA.ok && mpuReadAccel(MPU_A, ax, ay, az)) updateDetector(detA, ax, ay, az);
+    if (detB.ok && mpuReadAccel(MPU_B, ax, ay, az)) updateDetector(detB, ax, ay, az);
+    delay(10);
+  }
+  detA.fired = detB.fired = false;
+  Serial.println("[CAL] armed.\n");
+
+  lastPostMs   = millis();
+  lastSampleUs = micros();
+}
+
+/* ============================= LOOP ============================== */
+void loop() {
+  /* ---- sample at 100 Hz ---- */
+  if (micros() - lastSampleUs >= SAMPLE_US) {
+    lastSampleUs += SAMPLE_US;
+    float ax, ay, az;
+    if (detA.ok && mpuReadAccel(MPU_A, ax, ay, az)) updateDetector(detA, ax, ay, az);
+    if (detB.ok && mpuReadAccel(MPU_B, ax, ay, az)) updateDetector(detB, ax, ay, az);
+
+    float m = max(detA.mag, detB.mag);
+    if (m > windowPeakG) windowPeakG = m;
+  }
+
+  uint32_t now = millis();
+  bool anyFired  = detA.fired || detB.fired;
+  bool bothFired = detA.fired && detB.fired &&
+                   (abs((long)detA.firedAt - (long)detB.firedAt) < (long)PAIR_WINDOW_MS);
+
+  /* ---- event state machine ---- */
+  if (anyFired) {
+    if (!eventActive) {                     // event starts
+      eventActive    = true;
+      eventConfirmed = false;
+      eventStartMs   = now;
+      eventPeakG     = 0;
+      eventPeakRatio = 0;
+      Serial.println("[TRIG] shaking detected");
+    }
+    quietSinceMs = 0;
+    if (bothFired) eventConfirmed = true;
+    eventPeakG     = max(eventPeakG, max(detA.mag, detB.mag));
+    eventPeakRatio = max(eventPeakRatio, max(detA.ratio, detB.ratio));
+  } else if (eventActive) {
+    if (quietSinceMs == 0) quietSinceMs = now;
+    if (now - quietSinceMs >= DETRIG_HOLD_MS) {   // event ends
+      postEvent(quietSinceMs - eventStartMs);
+      eventActive = false;
+      quietSinceMs = 0;
+    }
+  }
+
+  /* ---- upload heartbeat ---- */
+  uint32_t period = eventActive ? POST_ACTIVE_MS : POST_IDLE_MS;
+  if (now - lastPostMs >= period) {
+    lastPostMs = now;
+    const char* status = !eventActive ? "IDLE"
+                       : (eventConfirmed ? "SHAKING" : "SINGLE");
+    postReading(status);
+    windowPeakG = 0;
+    lastSampleUs = micros();     // resync after the blocking POST
+
+    Serial.printf("A %.4f g (r%.1f) | B %.4f g (r%.1f) | %s\n",
+                  detA.mag, detA.ratio, detB.mag, detB.ratio, status);
+  }
+
+  /* ---- keep WiFi alive ---- */
+  static uint32_t lastWifiCheck = 0;
+  if (now - lastWifiCheck > 10000) {
+    lastWifiCheck = now;
+    if (WiFi.status() != WL_CONNECTED) { WiFi.disconnect(); connectWiFi(); }
+  }
+}
